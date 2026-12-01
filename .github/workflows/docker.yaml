@@ -3,6 +3,12 @@ name: Docker
 # ------------------------------------------------------------
 # 把 images.txt 里的镜像逐个 pull → tag → push 到阿里云 ACR
 #
+# 2026-12-01 修复：GitHub runner → 阿里云 ACR 的出网链路会间歇性抖动，
+# 表现为两种故障：① docker login 阶段被对端 RST（11-29 定时任务，
+# 3 秒即失败，整批 0 个镜像同步）；② docker push 长时间停住不动
+# （11-22 定时任务，push hermes-agent 卡死 86 分钟后被 90 分钟超时取消）。
+# 现改为：login 重试 3 次；push 套 900s 硬超时并重试 1 次；job 超时提到 120 分钟。
+#
 # 2026-11-16 修复：原流程用 easimon/maximize-build-space 把
 # /var/lib/docker 挪到自建卷上，在新版 runner 镜像下该动作会把根分区
 # 写满，runner 连 diag 日志都写不下去：
@@ -40,8 +46,9 @@ jobs:
     # 固定镜像是为了避免 ubuntu-latest 换版时磁盘布局变化再次踩坑；
     # 本任务只用到 docker CLI，不依赖新特性。
     runs-on: ubuntu-24.04
-    # 单个几十 GB 的镜像在国内线路下可能跑很久
-    timeout-minutes: 90
+    # 单个几十 GB 的镜像在国内线路下可能跑很久。
+    # 2026-12-01：90 → 120，给 push 超时重试留出余量（单镜像最坏 2×900s）。
+    timeout-minutes: 120
     permissions:
       contents: read
     steps:
@@ -90,11 +97,24 @@ jobs:
           echo "::error::缺少 ACR 凭据 Secret（ALIYUN_REGISTRY / ALIYUN_REGISTRY_USER / ALIYUN_REGISTRY_PASSWORD）"
           exit 1
         fi
-        # 用 --password-stdin，避免密码出现在进程列表与日志里
-        echo "${ALIYUN_REGISTRY_PASSWORD}" | docker login -u "${ALIYUN_REGISTRY_USER}" --password-stdin "${ALIYUN_REGISTRY}" || {
-          echo "::error::登录 ACR 失败，请检查 ALIYUN_REGISTRY / 用户名 / 密码"
+        # 用 --password-stdin，避免密码出现在进程列表与日志里。
+        # 2026-12-01：登录改为 3 次重试。历史上 11-29 的定时任务就是在这里
+        # 被对端 RST（read: connection reset by peer，报错发生在
+        # dockerauth.cn-hangzhou.aliyuncs.com 认证阶段，不是 401），
+        # 一次抖动就整批同步全灭。凭据错误时 3 次都会失败，仍会明确报错。
+        login_ok=0
+        for i in 1 2 3; do
+          if echo "${ALIYUN_REGISTRY_PASSWORD}" | docker login -u "${ALIYUN_REGISTRY_USER}" --password-stdin "${ALIYUN_REGISTRY}"; then
+            login_ok=1
+            break
+          fi
+          echo "::warning::第 ${i}/3 次登录 ACR 失败（多为到阿里云认证域名的网络抖动），10 秒后重试"
+          if [ "${i}" -lt 3 ]; then sleep 10; fi
+        done
+        if [ "${login_ok}" -ne 1 ]; then
+          echo "::error::连续 3 次登录 ACR 失败：请检查 ALIYUN_REGISTRY / 用户名 / 密码，或 runner 到阿里云的网络"
           exit 1
-        }
+        fi
 
         # ---------- 准备同步列表 ----------
         # 手动触发且填写了 images 输入时只同步指定镜像，否则同步 images.txt 全部
@@ -194,8 +214,33 @@ jobs:
             fi
 
             echo "docker tag ${image} ${new_image}"
+            if ! docker tag "${image}" "${new_image}"; then
+                echo "::error::打标签失败：${image} -> ${new_image}"
+                FAILED+=("${line}")
+                echo "::endgroup::"
+                continue
+            fi
+
+            # 2026-12-01：push 加 900s 硬超时 + 1 次重试。
+            # 11-22 的定时任务在 push hermes-agent 时卡死 86 分钟，
+            # 直接把 90 分钟的 job 超时耗尽、整批被取消。
+            # ACR push 是幂等的，已存在的 layer 重推会跳过。
             echo "docker push ${new_image}"
-            if docker tag "${image}" "${new_image}" && docker push "${new_image}"; then
+            push_ok=0
+            for attempt in 1 2; do
+              # -k 30：SIGTERM 后 30s 仍不退出则 SIGKILL，确保不会无限挂住
+              if timeout -k 30 900 docker push "${new_image}"; then
+                push_ok=1
+                break
+              fi
+              echo "::warning::第 ${attempt}/2 次推送失败或超时（900s）：${new_image}"
+              if [ "${attempt}" -lt 2 ]; then
+                docker info >/dev/null 2>&1 || true
+                sleep 15
+              fi
+            done
+
+            if [ "${push_ok}" -eq 1 ]; then
                 SUCCEEDED+=("${new_image}")
             else
                 echo "::error::推送失败：${new_image}"
